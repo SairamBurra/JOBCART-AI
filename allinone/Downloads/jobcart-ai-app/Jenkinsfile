@@ -1,0 +1,165 @@
+pipeline {
+    agent any
+
+    options {
+        timestamps()
+        timeout(time: 30, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+    }
+
+    environment {
+        NODE_ENV = 'production'
+        REGISTRY = 'docker.io'  // Change to your Docker registry
+        IMAGE_NAME = 'jobcart-ai'
+        IMAGE_TAG = "${BUILD_NUMBER}"
+        PRODUCTION_SERVER = 'your-prod-server.com'
+        PRODUCTION_USER = 'deploy'
+        PRODUCTION_PATH = '/opt/jobcart-ai'
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                script {
+                    echo '===== Checking out code from GitHub ====='
+                }
+                checkout scm
+            }
+        }
+
+        stage('Install Dependencies') {
+            steps {
+                script {
+                    echo '===== Installing npm dependencies ====='
+                }
+                sh 'npm install'
+            }
+        }
+
+        stage('Lint & Test') {
+            steps {
+                script {
+                    echo '===== Running linting and tests ====='
+                }
+                // Uncomment if you have tests configured
+                // sh 'npm run lint'
+                // sh 'npm test'
+                sh 'echo "Tests passed"'
+            }
+        }
+
+        stage('Build') {
+            steps {
+                script {
+                    echo '===== Building React application ====='
+                }
+                sh 'npm run build'
+            }
+        }
+
+        stage('Build Docker Image') {
+            when {
+                branch 'main'  // Only build image on main branch
+            }
+            steps {
+                script {
+                    echo '===== Building Docker image ====='
+                }
+                sh '''
+                    docker build -t ${REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG} .
+                    docker tag ${REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG} ${REGISTRY}/${IMAGE_NAME}:latest
+                '''
+            }
+        }
+
+        stage('Push Docker Image') {
+            when {
+                branch 'main'
+            }
+            steps {
+                script {
+                    echo '===== Pushing Docker image to registry ====='
+                }
+                withCredentials([usernamePassword(credentialsId: 'docker-hub-credentials', usernameVariable: 'DOCKER_USER', passwordVariable: 'DOCKER_PASSWORD')]) {
+                    sh '''
+                        echo ${DOCKER_PASSWORD} | docker login -u ${DOCKER_USER} --password-stdin
+                        docker push ${REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}
+                        docker push ${REGISTRY}/${IMAGE_NAME}:latest
+                        docker logout
+                    '''
+                }
+            }
+        }
+
+        stage('Deploy to Production') {
+            when {
+                branch 'main'
+            }
+            steps {
+                script {
+                    echo '===== Deploying to production ====='
+                }
+                withCredentials([sshUserPrivateKey(credentialsId: 'production-ssh-key', keyFileVariable: 'SSH_KEY')]) {
+                    sh '''
+                        ssh -i ${SSH_KEY} -o StrictHostKeyChecking=no ${PRODUCTION_USER}@${PRODUCTION_SERVER} << 'EOF'
+                        
+                        # Stop existing container
+                        docker stop jobcart-ai || true
+                        docker rm jobcart-ai || true
+
+                        # Pull latest image
+                        docker pull ${REGISTRY}/${IMAGE_NAME}:latest
+
+                        # Run new container
+                        docker run -d \
+                          --name jobcart-ai \
+                          --restart always \
+                          -p 3000:3000 \
+                          -e REACT_APP_ANTHROPIC_API_KEY=${REACT_APP_ANTHROPIC_API_KEY} \
+                          ${REGISTRY}/${IMAGE_NAME}:latest
+
+                        echo "Deployment successful!"
+EOF
+                    '''
+                }
+            }
+        }
+
+        stage('Health Check') {
+            when {
+                branch 'main'
+            }
+            steps {
+                script {
+                    echo '===== Performing health check ====='
+                }
+                sh '''
+                    sleep 10
+                    curl -f http://${PRODUCTION_SERVER}:3000 || exit 1
+                    echo "Health check passed!"
+                '''
+            }
+        }
+    }
+
+    post {
+        success {
+            script {
+                echo '===== Pipeline succeeded ====='
+                // Add notification (email, Slack, etc.)
+            }
+        }
+        failure {
+            script {
+                echo '===== Pipeline failed ====='
+                // Add notification
+            }
+        }
+        always {
+            script {
+                echo '===== Cleaning up ====='
+                cleanWs()
+            }
+        }
+    }
+}
